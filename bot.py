@@ -2,6 +2,7 @@ import os
 import re
 import hashlib
 import time
+import threading
 import json
 import requests
 from telegram import Update
@@ -26,28 +27,52 @@ def supabase_headers() -> dict:
     }
 
 def is_returning_user(user_id: int) -> bool:
-    res = requests.get(
-        f"{SUPABASE_URL}/rest/v1/users?user_id=eq.{user_id}&select=user_id",
-        headers=supabase_headers(),
-        timeout=10
-    )
-    return len(res.json()) > 0
+    try:
+        res = requests.get(
+            f"{SUPABASE_URL}/rest/v1/users?user_id=eq.{user_id}&select=user_id",
+            headers=supabase_headers(),
+            timeout=5
+        )
+        return len(res.json()) > 0
+    except Exception as e:
+        print(f"[WARN] Supabase unavailable (is_returning_user): {e}")
+        return True  # skip saving if DB is down
 
 def save_user(user_id: int, first_name: str):
-    requests.post(
-        f"{SUPABASE_URL}/rest/v1/users",
-        headers={**supabase_headers(), "Prefer": "ignore-duplicates"},
-        json={"user_id": user_id, "first_name": first_name},
-        timeout=10
-    )
+    try:
+        requests.post(
+            f"{SUPABASE_URL}/rest/v1/users",
+            headers={**supabase_headers(), "Prefer": "ignore-duplicates"},
+            json={"user_id": user_id, "first_name": first_name},
+            timeout=5
+        )
+    except Exception as e:
+        print(f"[WARN] Supabase unavailable (save_user): {e}")
 
 def log_request(user_id: int, original_url: str, converted_url: str):
-    requests.post(
-        f"{SUPABASE_URL}/rest/v1/requests",
-        headers=supabase_headers(),
-        json={"user_id": user_id, "original_url": original_url, "converted_url": converted_url},
-        timeout=10
-    )
+    try:
+        requests.post(
+            f"{SUPABASE_URL}/rest/v1/requests",
+            headers=supabase_headers(),
+            json={"user_id": user_id, "original_url": original_url, "converted_url": converted_url},
+            timeout=5
+        )
+    except Exception as e:
+        print(f"[WARN] Supabase unavailable (log_request): {e}")
+
+def supabase_keepalive():
+    """Ping Supabase every 12 hours so the free project is never paused for inactivity."""
+    while True:
+        try:
+            requests.get(
+                f"{SUPABASE_URL}/rest/v1/users?select=user_id&limit=1",
+                headers=supabase_headers(),
+                timeout=10
+            )
+            print("[INFO] Supabase keep-alive ping sent")
+        except Exception as e:
+            print(f"[WARN] Supabase keep-alive failed: {e}")
+        time.sleep(12 * 60 * 60)
 
 # ── Shopee Affiliate API ─────────────────────────────────────────────────────
 def generate_auth_header(app_id: str, secret: str, payload: str) -> dict:
@@ -92,6 +117,9 @@ SHOPEE_PATTERN = re.compile(
 
 def find_shopee_links(text: str) -> list[str]:
     return SHOPEE_PATTERN.findall(text)
+
+# ── Admin Config ─────────────────────────────────────────────────────────────
+ADMIN_USER_ID = 47474262
 
 # ── Telegram Handlers ────────────────────────────────────────────────────────
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -148,10 +176,50 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode=ParseMode.HTML
         )
 
+async def announce(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_USER_ID:
+        await update.message.reply_text("⛔ you are not authorised to use this command.")
+        return
+
+    if not context.args:
+        await update.message.reply_text("usage: /announce your message here")
+        return
+
+    message_text = " ".join(context.args)
+
+    # Fetch all user IDs from Supabase
+    try:
+        res = requests.get(
+            f"{SUPABASE_URL}/rest/v1/users?select=user_id",
+            headers=supabase_headers(),
+            timeout=10
+        )
+        users = res.json()
+    except Exception as e:
+        await update.message.reply_text(f"⚠️ could not reach the database: {e}")
+        return
+
+    success, failed = 0, 0
+    for user in users:
+        try:
+            await context.bot.send_message(chat_id=user["user_id"], text=message_text)
+            success += 1
+        except Exception as e:
+            print(f"[ERROR] Could not send to {user['user_id']}: {e}")
+            failed += 1
+
+    await update.message.reply_text(
+        "✅ announcement sent!\n\n"
+        f"• delivered: {success}\n"
+        f"• failed: {failed}"
+    )
+
 # ── Main ─────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("announce", announce))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    threading.Thread(target=supabase_keepalive, daemon=True).start()
     print("✅ Bot is running...")
     app.run_polling()
